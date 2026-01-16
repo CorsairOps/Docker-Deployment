@@ -1,0 +1,257 @@
+services:
+
+  # API Gateway Service ------------------------------------------------------------------------------------------------
+  api-gateway:
+    container_name: cops-api-gateway
+    restart: unless-stopped
+    image: wadetyler/corsairops-api-gateway:latest
+    ports:
+      - "9000:9000"
+    networks:
+      cops-microservice-network:
+
+    environment:
+      JWT_ISSUER_URI: ${JWT_ISSUER_URI}
+      API_GATEWAY_URL: ${API_GATEWAY_URL}
+      ASSET_SERVICE_URL: http://asset-service:8080
+      USER_SERVICE_URL: http://user-service:8081
+      MISSION_SERVICE_URL: http://mission-service:8082
+      AUTH_SERVICE_URL: ${AUTH_SERVICE_URL}
+      MAINTENANCE_SERVICE_URL: http://maintenance-service:8084
+      CLIENT_URL: ${CLIENT_URL}
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS}
+
+  # Frontend -----------------------------------------------------------------------------------------------------------
+  frontend:
+    image: wadetyler/corsairops-frontend:latest
+    container_name: cops-frontend
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      NEXTAUTH_SECRET: ${FRONTEND_NEXTAUTH_SECRET}
+      NEXT_PUBLIC_API_BASE_URL: ${API_GATEWAY_URL}
+      KEYCLOAK_CLIENT_ID: ${FRONTEND_KEYCLOAK_CLIENT_ID}
+      KEYCLOAK_CLIENT_SECRET: ${FRONTEND_KEYCLOAK_CLIENT_SECRET}
+      KEYCLOAK_ISSUER: ${JWT_ISSUER_URI}
+      NEXT_PUBLIC_KEYCLOAK_LOGOUT_URL: ${FRONTEND_NEXT_PUBLIC_KEYCLOAK_LOGOUT_URL}
+      NEXT_PUBLIC_MAPBOX_TOKEN: ${FRONTEND_NEXT_PUBLIC_MAPBOX_TOKEN}
+
+  # KeyCloak Auth Service ----------------------------------------------------------------------------------------------
+  auth-service:
+    image: quay.io/keycloak/keycloak:26.4.0
+    restart: unless-stopped
+    container_name: cops-auth-service
+    ports:
+      - "8083:8080"
+    networks:
+      - cops-microservice-network
+      - cops-auth-service-network
+    depends_on:
+      - auth-service-db
+    volumes:
+      - ./keycloak-data:/opt/keycloak/data/import
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:8083/health/ready" ]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://cops-auth-service-db:5432/${AUTH_DB_NAME}
+      KC_DB_USERNAME: ${AUTH_DB_USER}
+      KC_DB_PASSWORD: ${AUTH_DB_PASSWORD}
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KC_BOOTSTRAP_ADMIN_USERNAME}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_BOOTSTRAP_ADMIN_PASSWORD}
+    command: start-dev --import-realm
+
+  # Auth Service Database
+  auth-service-db:
+    image: postgres:15
+    restart: unless-stopped
+    container_name: cops-auth-service-db
+    environment:
+      POSTGRES_USER: ${AUTH_DB_USER}
+      POSTGRES_PASSWORD: ${AUTH_DB_PASSWORD}
+      POSTGRES_DB: ${AUTH_DB_NAME}
+    networks:
+      - cops-auth-service-network
+    volumes:
+      - auth-service-db:/var/lib/postgresql/data
+
+  # Kafka Event Service ------------------------------------------------------------------------------------------------
+  event-service:
+    image: confluentinc/cp-kafka:7.7.0
+    restart: unless-stopped
+    container_name: cops-event-service
+    ports:
+      - "9092"
+    networks:
+      - cops-microservice-network
+    environment:
+      # Core KRaft setup
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_NODE_ID: 1
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@event-service:9093
+      KAFKA_LISTENERS: PLAINTEXT://event-service:29092,CONTROLLER://event-service:9092,PLAINTEXT_HOST://0.0.0.0:9092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://event-service:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+
+      # Cluster info
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_LOG_DIRS: /tmp/kraft-combined-logs
+
+  # Kafka Init Topic Script
+  topic-init:
+    image: confluentinc/cp-kafka:7.7.0
+    container_name: cops-topic-init
+    depends_on:
+      - event-service
+    entrypoint: [ "/bin/sh", "-c" ]
+    command: >
+      "
+      echo 'Waiting for Kafka to be ready...';
+      cub kafka-topics --list --bootstrap-server event-service:9092;
+      echo 'Creating topics...';
+      kafka-topics --create --if-not-exists --topic asset-location-updates --partitions 3 --replication-factor 1 --bootstrap-server event-service:29092;
+      echo 'Topics created.';
+      "
+    environment:
+      KAFKA_HEAP_OPTS: "-Xms256M -Xmx512M"
+    restart: "no"
+
+  # Asset Service ------------------------------------------------------------------------------------------------------
+  asset-service:
+    container_name: cops-asset-service
+    restart: unless-stopped
+    image: wadetyler/corsairops-asset-service:latest
+    networks:
+      - cops-microservice-network
+      - cops-asset-service-network
+    depends_on:
+      - asset-service-db
+    environment:
+      DB_USER: ${ASSET_DB_USER}
+      DB_PASSWORD: ${ASSET_DB_PASSWORD}
+      DB_NAME: ${ASSET_DB_NAME}
+      DB_URL: jdbc:postgresql://asset-service-db:5432/${ASSET_DB_NAME}
+      API_GATEWAY_URL: ${API_GATEWAY_URL}
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS}
+
+  # Asset Service Database
+  asset-service-db:
+    image: postgres:15
+    container_name: cops-asset-service-db
+    environment:
+      POSTGRES_USER: ${ASSET_DB_USER}
+      POSTGRES_PASSWORD: ${ASSET_DB_PASSWORD}
+      POSTGRES_DB: ${ASSET_DB_NAME}
+    volumes:
+      - asset-service-data:/var/lib/postgresql/data
+    networks:
+      - cops-asset-service-network
+
+  # User Service -------------------------------------------------------------------------------------------------------
+  user-service:
+    container_name: cops-user-service
+    restart: unless-stopped
+    image: wadetyler/corsairops-user-service:latest
+    networks:
+      cops-microservice-network:
+    environment:
+      API_GATEWAY_URL: ${API_GATEWAY_URL}
+      AUTH_SERVICE_URL: ${AUTH_SERVICE_URL}
+      AUTH_SERVICE_REALM: ${AUTH_SERVICE_REALM}
+      AUTH_SERVICE_CLIENT_ID: ${AUTH_SERVICE_CLIENT_ID}
+      AUTH_SERVICE_CLIENT_SECRET: ${AUTH_SERVICE_CLIENT_SECRET}
+
+  # Mission Service ----------------------------------------------------------------------------------------------------
+  mission-service:
+    container_name: cops-mission-service
+    image: wadetyler/corsairops-mission-service:latest
+    restart: unless-stopped
+    networks:
+      cops-microservice-network:
+      cops-mission-service-network:
+    depends_on:
+      - mission-service-db
+    environment:
+      API_GATEWAY_URL: ${API_GATEWAY_URL}
+      DB_USER: ${MISSION_DB_USER}
+      DB_PASSWORD: ${MISSION_DB_PASSWORD}
+      DB_NAME: ${MISSION_DB_NAME}
+      DB_URL: jdbc:postgresql://mission-service-db:5432/${MISSION_DB_NAME}
+      USER_SERVICE_URL: http://user-service:8081
+      ASSET_SERVICE_URL: http://asset-service:8080
+      ENCRYPTION_KEY: ${MISSION_ENCRYPTION_KEY}
+
+  # Mission Service Database
+  mission-service-db:
+    image: postgres:15
+    container_name: cops-mission-service-db
+    environment:
+      POSTGRES_USER: ${MISSION_DB_USER}
+      POSTGRES_PASSWORD: ${MISSION_DB_PASSWORD}
+      POSTGRES_DB: ${MISSION_DB_NAME}
+    volumes:
+      - mission-service-data:/var/lib/postgresql/data
+    networks:
+      - cops-mission-service-network
+
+  # Maintenance Service ------------------------------------------------------------------------------------------------
+  maintenance-service:
+    container_name: cops-maintenance-service
+    image: wadetyler/corsairops-maintenance-service:latest
+    restart: unless-stopped
+    networks:
+      cops-microservice-network:
+      cops-maintenance-service-network:
+    depends_on:
+      - maintenance-service-db
+    environment:
+      API_GATEWAY_URL: ${API_GATEWAY_URL}
+      ASSET_SERVICE_URL: http://asset-service:8080
+      USER_SERVICE_URL: http://user-service:8081
+      DB_USER: ${MAINTENANCE_DB_USER}
+      DB_PASSWORD: ${MAINTENANCE_DB_PASSWORD}
+      DB_NAME: ${MAINTENANCE_DB_NAME}
+      DB_URL: jdbc:postgresql://maintenance-service-db:5432/${MAINTENANCE_DB_NAME}
+
+  # Maintenance Service Database
+  maintenance-service-db:
+    image: postgres:15
+    container_name: cops-maintenance-service-db
+    environment:
+      POSTGRES_USER: ${MAINTENANCE_DB_USER}
+      POSTGRES_PASSWORD: ${MAINTENANCE_DB_PASSWORD}
+      POSTGRES_DB: ${MAINTENANCE_DB_NAME}
+    volumes:
+      - maintenance-service-data:/var/lib/postgresql/data
+    networks:
+      - cops-maintenance-service-network
+
+# Volumes --------------------------------------------------------------------------------------------------------------
+volumes:
+  asset-service-data:
+  auth-service-db:
+  keycloak-data:
+  mission-service-data:
+  maintenance-service-data:
+
+# Networks -------------------------------------------------------------------------------------------------------------
+networks:
+  cops-microservice-network:
+    driver: bridge
+  cops-auth-service-network:
+    driver: bridge
+  cops-asset-service-network:
+    driver: bridge
+  cops-mission-service-network:
+    driver: bridge
+  cops-maintenance-service-network:
+    driver: bridge
