@@ -63,6 +63,8 @@ services:
       KC_DB_PASSWORD: ${AUTH_DB_PASSWORD}
       KC_BOOTSTRAP_ADMIN_USERNAME: ${KC_BOOTSTRAP_ADMIN_USERNAME}
       KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_BOOTSTRAP_ADMIN_PASSWORD}
+      KC_PROXY_HEADERS: "xforwarded"
+      KC_HOSTNAME: ${KC_HOSTNAME}
     command: start-dev --import-realm
 
   # Auth Service Database
